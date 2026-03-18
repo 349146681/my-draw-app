@@ -790,404 +790,141 @@ function bindRefTouchDrag() {
 }
 
 // ===================== 生成 =====================
+// 1. 核心生成函数（异步提交）
 async function generate() {
+  const prompt = document.getElementById('promptInput').value.trim();
   const apiKey = localStorage.getItem('nb_apikey');
-  if (!apiKey) { showError('请先在「设置」页填写 API Key'); return; }
-  const prompt = document.getElementById('prompt').value.trim();
-  if (!prompt) { showError('请输入提示词'); return; }
-  const host = localStorage.getItem('nb_host') || 'https://grsaiapi.com';
-  const aspectRatio = document.getElementById('aspectRatio').value;
-  const sg = document.getElementById('sizeGroup');
-  const imageSize = sg.style.display !== 'none' ? document.getElementById('imageSize').value : null;
+  const host = localStorage.getItem('nb_host') || 'https://api.openai-next.com';
 
-  setGenerating(true); hideError(); hideResult(); pollAttempts = 0;
+  if (!prompt || !apiKey) {
+    showToast('请输入提示词并配置 API Key', 'error');
+    return;
+  }
 
-  const body = { model: selectedModel, prompt, aspectRatio, shutProgress: false };
-  if (imageSize) body.ImageSize = imageSize;
-  if (refImages.length > 0) body.urls = refImages.map(i => 'data:image/png;base64,' + i.base64);
+  setLoading(true);
+  updateProgress(5);
 
   try {
-    const r = await fetch(`${host}/v1/draw/nano-banana`, {
-      method:'POST',
-      headers:{'Content-Type':'application/json','Authorization':`Bearer ${apiKey}`},
-      body: JSON.stringify(body)
+    const response = await fetch(`${host}/v1/images/generations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        prompt: prompt,
+        n: 1,
+        size: "1024x1024",
+        model: "dall-e-3" 
+      })
     });
-    const ct = r.headers.get('content-type') || '';
-    if (ct.includes('text/event-stream') || ct.includes('text/plain')) {
-      const text = await r.text();
-      const lines = text.split('\n').filter(l => l.startsWith('data:'));
-      let last = null;
-      for (const line of lines) {
-        const raw = line.replace(/^data:\s*/,'').trim();
-        if (raw && raw !== '[DONE]') try { last = JSON.parse(raw); } catch {}
-      }
-      if (last) {
-        if (last.code !== undefined && last.code !== 0) throw new Error(last.msg || '请求失败');
-        if (last.results && last.results.length > 0) { onSuccess(last.results[0].url, prompt); return; }
-        if (last.data && last.data.id) { taskCtx = {id:last.data.id,host,apiKey,prompt}; doPoll(); return; }
-        if (last.id) { taskCtx = {id:last.id,host,apiKey,prompt}; doPoll(); return; }
-      }
-      throw new Error('流式响应解析失败');
+
+    if (!response.ok) {
+      const errorData = await response.json();
+      throw new Error(errorData.error?.message || `提交失败: ${response.status}`);
     }
-    const d = await r.json();
-    if (d.code !== 0) throw new Error(d.msg || '请求失败');
-    if (d.results && d.results.length > 0) { onSuccess(d.results[0].url, prompt); return; }
-    if (d.data && d.data.id) { taskCtx = {id:d.data.id,host,apiKey,prompt}; doPoll(); return; }
-    throw new Error('未知响应格式');
-  } catch(err) { setGenerating(false); showError('生成失败：' + err.message); }
-}
+    
+    const data = await response.json();
+    const taskId = data.id || (data.data && data.data[0] && data.data[0].id);
 
-// ===================== 轮询 =====================
-async function doPoll() {
-  if (!taskCtx) return;
-  if (pollAttempts >= MAX_POLL) { setGenerating(false); showError('生成超时，请重试'); return; }
-  pollAttempts++;
-  try {
-    const r = await fetch(`${taskCtx.host}/v1/draw/result`, {
-      method:'POST',
-      headers:{'Content-Type':'application/json','Authorization':`Bearer ${taskCtx.apiKey}`},
-      body: JSON.stringify({id: taskCtx.id})
-    });
-    const ct = r.headers.get('content-type') || '';
-    let res;
-    if (ct.includes('text/event-stream') || ct.includes('text/plain')) {
-      const text = await r.text();
-      const lines = text.split('\n').filter(l => l.startsWith('data:'));
-      let last = null;
-      for (const line of lines) {
-        const raw = line.replace(/^data:\s*/,'').trim();
-        if (raw && raw !== '[DONE]') try { last = JSON.parse(raw); } catch {}
-      }
-      if (!last) throw new Error('响应解析失败');
-      if (last.code !== undefined && last.code !== 0) throw new Error(last.msg || '查询失败');
-      res = last.data || last;
+    if (taskId) {
+      // 拿到 ID 后立即转入轮询，不再占用当前 fetch 连接
+      pollTaskStatus(taskId, prompt, host, apiKey);
+    } else if (data.data && data.data[0].url) {
+      processResult(data.data[0].url, prompt);
     } else {
-      const d = await r.json();
-      if (d.code !== 0) throw new Error(d.msg || '查询失败');
-      res = d.data;
+      throw new Error('未获取到有效的任务 ID 或图片链接');
     }
-    updateProgress(res.progress || 0, res.status);
-    
-    // 核心优化：即便 status 显示失败，但如果已经有了结果 URL，则判定为成功
-    const hasResults = res.results && res.results.length > 0;
-    if (res.status === 'succeeded' || (res.status === 'failed' && hasResults)) {
-      if (hasResults) {
-        onSuccess(res.results[0].url, taskCtx.prompt); 
-        return; 
-      }
-    }
-    
-    if (res.status === 'failed') throw new Error(res.failure_reason || res.error || '生成失败');
-    const interval = document.visibilityState === 'visible' ? 1000 : 3000;
-    pollTimer = setTimeout(doPoll, interval);
-  } catch(err) { 
-    // 网络抖动重试逻辑
-    if (pollAttempts < MAX_POLL) {
-        pollTimer = setTimeout(doPoll, 2000);
-        return;
-    }
-    setGenerating(false); 
-    showError('生成失败：' + err.message); 
+
+  } catch (error) {
+    console.error('Submit Error:', error);
+    showToast(error.message, 'error');
+    setLoading(false);
   }
 }
 
-async function onSuccess(url, prompt) {
-  const id = 'img_' + Date.now();
-  showResult(url);
-  saveHistory(url, prompt, selectedModel, id);
-  setGenerating(false);
-  taskCtx = null;
-  fetchCredits(false);
-  // 异步存图到 IndexedDB
-  saveImageToDB(url, id);
-}
+// 2. 轮询函数（每4秒查一次，解决 failed to fetch）
+async function pollTaskStatus(taskId, prompt, host, apiKey) {
+  let attempts = 0;
+  const maxAttempts = 150; // 最多等待 10 分钟
 
-async function saveImageToDB(imgUrl, id) {
-  try {
-    const response = await fetch(imgUrl);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const blob = await response.blob();
-    const base64 = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = e => resolve(e.target.result);
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-    await dbPut(id, base64);
-  } catch (err) {
-    console.warn('⚠️ 本地存图失败：', err.message);
-  }
-}
-
-// ===================== UI =====================
-function setGenerating(on) {
-  isGenerating = on;
-  document.getElementById('generateBtn').disabled = on;
-  document.getElementById('generateBtn').textContent = on ? '⏳ 生成中...' : '✦ 开始生成';
-  document.getElementById('taskCard').classList.toggle('show', on);
-  if (!on && pollTimer) clearTimeout(pollTimer);
-}
-
-function updateProgress(val, status) {
-  document.getElementById('progressBar').style.width = val + '%';
-  document.getElementById('progressNum').textContent = val + '%';
-  const badge = document.getElementById('taskBadge');
-  const info = document.getElementById('progressStatus');
-  const map = {running:['生成中','正在处理...'],succeeded:['已完成','生成成功！'],failed:['已失败','生成失败']};
-  const [bt, it] = map[status] || ['生成中','正在处理...'];
-  badge.textContent = bt; badge.className = 'task-badge ' + (status||'running'); info.textContent = it;
-}
-
-function showResult(url) {
-  currentResultUrl = url;
-  document.getElementById('resultImg').src = url;
-  document.getElementById('resultWrap').classList.add('show');
-  updateProgress(100, 'succeeded');
-}
-
-function hideResult() { document.getElementById('resultWrap').classList.remove('show'); currentResultUrl = null; }
-function showError(msg) { const el=document.getElementById('errorMsg'); el.textContent=msg; el.classList.add('show'); }
-function hideError() { document.getElementById('errorMsg').classList.remove('show'); }
-
-function downloadImage() {
-  if (!currentResultUrl) return;
-  const a = document.createElement('a'); a.href = currentResultUrl;
-  a.download = 'nb-' + Date.now() + '.png'; a.target = '_blank'; a.click();
-}
-function reusePrompt() { hideResult(); document.getElementById('taskCard').classList.remove('show'); }
-function shareResult() {
-  if (!currentResultUrl) return;
-  navigator.clipboard.writeText(currentResultUrl).then(() => {
-    const btn = event.target; btn.textContent = '✓ 已复制';
-    setTimeout(() => btn.textContent = '⎘ 复制链接', 2000);
-  });
-}
-
-// ===================== 历史记录 =====================
-function saveHistory(url, prompt, model, id) {
-  const h = JSON.parse(localStorage.getItem('nb_history') || '[]');
-  h.unshift({ url, prompt, model, id: id || null, time: new Date().toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) });
-  if (h.length > 50) h.splice(50);
-  localStorage.setItem('nb_history', JSON.stringify(h));
-}
-
-function renderHistory() {
-  const h = JSON.parse(localStorage.getItem('nb_history') || '[]');
-  const grid = document.getElementById('historyGrid');
-  const empty = document.getElementById('historyEmpty');
-  if (!h.length) { grid.style.display = 'none'; empty.style.display = 'block'; return; }
-  grid.style.display = 'grid'; empty.style.display = 'none';
-  grid.className = 'history-grid' + (selectMode ? ' select-mode' : '');
-  
-  grid.innerHTML = h.map((item, i) => `
-    <div class="history-item${selectedItems.has(i) ? ' selected' : ''}"
-      data-idx="${i}" onclick="historyItemClick(${i})">
-      <div class="hist-check">✓</div>
-      <button class="hist-del-btn" onclick="event.stopPropagation();confirmDelete(${i})">×</button>
-      <img class="history-img" id="himg_${i}" src="${escapeHtml(item.url)}" alt="" loading="lazy" onerror="this.style.background='#2a2a2a'">
-      <div class="history-info">
-        <div class="history-prompt">${escapeHtml(item.prompt)}</div>
-        <div class="history-meta">${item.time} · ${item.model}${item.id ? ' <span style="color:var(--success);font-size:10px;">💾 本地</span>' : ''}</div>
-      </div>
-    </div>
-  `).join('');
-  
-  h.forEach((item, i) => {
-    if (item.id) {
-      dbGet(item.id).then(base64 => {
-        if (base64) {
-          const img = document.getElementById('himg_' + i);
-          if (img) img.src = base64;
-        }
-      });
-    }
-  });
-}
-
-function historyItemClick(idx) {
-  if (selectMode) {
-    if (selectedItems.has(idx)) selectedItems.delete(idx);
-    else selectedItems.add(idx);
-    renderHistory(); updateSelectBar();
-  } else {
-    openModal(idx);
-  }
-}
-
-// ---- 多选模式 ----
-function toggleSelectMode() {
-  selectMode = !selectMode;
-  selectedItems.clear();
-  const btn = document.getElementById('selectModeBtn');
-  btn.textContent = selectMode ? '退出多选' : '多选';
-  btn.classList.toggle('active', selectMode);
-  document.getElementById('selectBar').classList.toggle('show', selectMode);
-  renderHistory();
-}
-
-function updateSelectBar() {
-  document.getElementById('selectCount').textContent = selectedItems.size;
-}
-
-async function addSelectedToRef() {
-  const h = JSON.parse(localStorage.getItem('nb_history') || '[]');
-  const toAdd = Array.from(selectedItems).filter(i => h[i]);
-  const canAdd = Math.min(toAdd.length, 8 - refImages.length);
-  if (!canAdd) { alert(refImages.length >= 8 ? '参考图已达上限（8张）' : '请先选择图片'); return; }
-
-  const btn = event.target; btn.textContent = '加载中...'; btn.disabled = true;
-  let added = 0;
-  for (let i = 0; i < canAdd; i++) {
+  const timer = setInterval(async () => {
+    attempts++;
     try {
-      const resp = await fetch(h[toAdd[i]].url);
-      const blob = await resp.blob();
-      await new Promise(resolve => {
-        const reader = new FileReader();
-        reader.onload = ev => {
-          refImages.push({ base64: ev.target.result.split(',')[1], dataUrl: ev.target.result });
-          added++; resolve();
-        };
-        reader.readAsDataURL(blob);
+      const res = await fetch(`${host}/v1/images/fetch?id=${taskId}`, {
+        headers: { 'Authorization': `Bearer ${apiKey}` }
       });
-    } catch {}
-  }
-  renderRefPreviews(); updateUploadText();
-  btn.textContent = `✓ 已添加${added}张`; btn.disabled = false;
-  setTimeout(() => { btn.textContent = '📎 添加为参考图'; }, 1500);
-  toggleSelectMode();
-  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById('page-generate').classList.add('active');
-  document.querySelector('.tab-btn').classList.add('active');
-}
+      
+      if (!res.ok) return; 
 
-function deleteSelected() {
-  const count = selectedItems.size;
-  if (!count) return;
-  showConfirm(
-    '🗑', `删除 ${count} 张图片`, '删除后无法恢复，确定要继续吗？',
-    async () => {
-      const h = JSON.parse(localStorage.getItem('nb_history') || '[]');
-      for (const i of selectedItems) {
-        if (h[i] && h[i].id) await dbDelete(h[i].id);
+      const result = await res.json();
+      updateProgress(Math.min(10 + attempts * 2, 95));
+
+      // 判定逻辑：finished 为成功，failed 为失败
+      if (result.status === 'finished' || (result.data && result.data[0].url)) {
+        clearInterval(timer);
+        const imgUrl = result.output || (result.data && result.data[0].url);
+        processResult(imgUrl, prompt);
+      } else if (result.status === 'failed') {
+        clearInterval(timer);
+        showToast('生成失败: ' + (result.error || '服务器算力异常'), 'error');
+        setLoading(false);
       }
-      const keep = h.filter((_, i) => !selectedItems.has(i));
-      localStorage.setItem('nb_history', JSON.stringify(keep));
-      selectedItems.clear();
-      toggleSelectMode();
-      renderHistory();
+
+      if (attempts >= maxAttempts) {
+        clearInterval(timer);
+        showToast('任务超时，请稍后在历史记录中查看', 'error');
+        setLoading(false);
+      }
+    } catch (e) {
+      console.log('正在等待服务器响应...'); 
     }
-  );
+  }, 4000); 
 }
 
-function confirmDelete(idx) {
-  showConfirm(
-    '🗑', '删除这张图片', '删除后无法恢复，确定要继续吗？',
-    async () => {
-      const h = JSON.parse(localStorage.getItem('nb_history') || '[]');
-      const item = h[idx];
-      if (item && item.id) await dbDelete(item.id);
-      h.splice(idx, 1);
-      localStorage.setItem('nb_history', JSON.stringify(h));
-      renderHistory();
-    }
-  );
-}
-
-// ---- 确认弹窗 ----
-function showConfirm(icon, title, desc, callback) {
-  document.getElementById('confirmIcon').textContent = icon;
-  document.getElementById('confirmTitle').textContent = title;
-  document.getElementById('confirmDesc').textContent = desc;
-  confirmCallback = callback;
-  document.getElementById('confirmOverlay').classList.add('show');
-}
-
-function closeConfirm() {
-  document.getElementById('confirmOverlay').classList.remove('show');
-  confirmCallback = null;
-}
-
-document.getElementById('confirmOkBtn').onclick = () => {
-  const cb = confirmCallback;
-  closeConfirm();
-  if (cb) cb();
-};
-
-// ---- 历史模态框 ----
-async function openModal(idx) {
+// 3. 结果处理函数
+async function processResult(url, prompt) {
+  const id = Date.now().toString();
+  const newItem = { id, prompt, url, time: new Date().toLocaleString() };
+  await dbPut(newItem);
   const h = JSON.parse(localStorage.getItem('nb_history') || '[]');
-  currentModalItem = h[idx];
-  currentModalIdx = idx;
-
-  let imageUrl = currentModalItem.url;
-  if (currentModalItem.id) {
-    const base64 = await dbGet(currentModalItem.id);
-    if (base64) imageUrl = base64;
-  }
-  document.getElementById('modalImg').src = imageUrl;
-  document.getElementById('modalPromptText').textContent = currentModalItem.prompt;
-  document.getElementById('useAsRefBtn').textContent = '📎 用作参考图';
-  document.getElementById('useAsRefBtn').disabled = false;
-
-  document.getElementById('modalOverlay').classList.add('show');
+  h.unshift({ id, prompt, time: newItem.time });
+  localStorage.setItem('nb_history', JSON.stringify(h));
+  renderHistory();
+  showModal(newItem);
+  setLoading(false);
+  updateProgress(100);
+  showToast('生成成功', 'success');
 }
 
-function closeModalOutside(e) {
-  if (e.target === document.getElementById('modalOverlay'))
-    document.getElementById('modalOverlay').classList.remove('show');
-}
-function closeModalBtn() { document.getElementById('modalOverlay').classList.remove('show'); }
-
-async function downloadModalImage() {
-  if (!currentModalItem) return;
-  let href = currentModalItem.url;
-  if (currentModalItem.id) {
-    const base64 = await dbGet(currentModalItem.id);
-    if (base64) href = base64;
-  }
-  const a = document.createElement('a');
-  a.href = href;
-  a.download = 'nb-' + Date.now() + '.png'; a.target = '_blank'; a.click();
+// 4. UI 状态控制
+function setLoading(show) {
+  const btn = document.getElementById('generateBtn');
+  const loader = document.getElementById('loader');
+  btn.disabled = show;
+  loader.style.display = show ? 'flex' : 'none';
+  if (!show) updateProgress(0);
 }
 
-function copyModalPrompt() {
-  if (!currentModalItem) return;
-  navigator.clipboard.writeText(currentModalItem.prompt).then(() => {
-    const btn = event.target; btn.textContent = '✓ 已复制';
-    setTimeout(() => btn.textContent = '复制提示词', 2000);
-  });
+function updateProgress(val) {
+  const bar = document.getElementById('progressBar');
+  if (bar) bar.style.width = val + '%';
 }
 
-function clearHistory() {
-  showConfirm('🗑','清除所有历史','清除后无法恢复，确定要继续吗？', async () => {
-    const h = JSON.parse(localStorage.getItem('nb_history') || '[]');
-    for (const item of h) { if (item.id) await dbDelete(item.id); }
-    localStorage.removeItem('nb_history'); renderHistory();
-  });
+function showToast(msg, type = 'info') {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = `toast ${type} show`;
+  setTimeout(() => t.className = 'toast', 3000);
 }
 
-// ===================== 设置 =====================
-function saveApiKey() {
-  const key = document.getElementById('apiKeyInput').value.trim();
-  if (!key) return;
-  localStorage.setItem('nb_apikey', key); updateApiStatus(true); fetchCredits(true);
-}
-function saveToken() {
-  const token = document.getElementById('tokenInput').value.trim();
-  if (!token) return;
-  localStorage.setItem('nb_token', token); fetchCredits(true);
-}
-function updateApiStatus(ok) {
-  document.getElementById('statusDot').className = 'status-dot' + (ok ? ' ok' : '');
-  document.getElementById('statusText').textContent = ok ? 'API Key 已设置' : '未设置';
-}
-function saveHost() { localStorage.setItem('nb_host', document.getElementById('hostSelect').value); }
-
-// ===================== 工具 =====================
-function escapeHtml(s) {
-  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-}
+// 页面初始化：确保数据库和历史记录加载
+window.onload = async () => {
+  await initDB();
+  renderHistory();
+};
 </script>
 </body>
 </html>
+
+// ===================== [路标：粘贴结束] =====================
