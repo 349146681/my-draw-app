@@ -1,7 +1,7 @@
 {
   "name": "Nano Banana 画图",
   "short_name": "NanoBanana",
-  "start_url": "nano.html",
+  "start_url": "index.html",
   "display": "standalone",
   "background_color": "#0d0d0d",
   "theme_color": "#f5c518",
